@@ -308,6 +308,7 @@ def test_facts_flag_is_validated():
         ("\n".join(f"- 2026-01-{i % 28 + 1:02d} 10:{i % 60:02d} item {i} £{i},000" for i in range(5_000)),
          "Today: report if the total is more than £10,000 within 30 working days."),
         ("Today is 1 March 2027. " + "12:00 1 March 2027 " * 5_000, "Within 14 days after today."),
+        ("$1" + "\n" * 19_900, "Is it above $200?"),
         ("Dziś 2026-01-01. " + "01.1900 - obecnie; " * 5_000, "Co najmniej 3 lata, na osobę, 4 osoby."),
     ],
 )
@@ -545,3 +546,59 @@ def test_no_identifier_is_said_to_be_missing_from_a_state_read_only_in_part():
     assert lines_of("x " * 10_001 + "contact a@b.com", rule) == []
     assert lines_of("x " * 100 + "no contact", rule) == ["The text contains no e-mail address"]
     assert lines_of("contact a@b.com " + "x " * 10_001, rule) == ["The text contains e-mail address: a@b.com"]
+
+
+@pytest.mark.parametrize("amount", [
+    # English
+    "$1.5 million", "$1.5-million", "$1.5\nmillion", "$1.5\n    million", "$1.5m", "$2 m", "$1.5M", "$1.5 M", "$1.5MM",
+    "$1.5 mil", "$1.5 m/year", "$300k", "$300 thousand", "$2 hundred thousand", "$2bn", "$2 billion", "$2B", "$2 B",
+    "$2T", "$2tn", "$2 trillion",
+    # Polish, German, Norwegian
+    "USD 300 tys.", "USD 300 tysięcy", "USD 2 mln", "USD 2,5 miliona", "USD 2 mld", "USD 2 bln",
+    "USD 300 Tsd.", "USD 300 Tausend", "USD 2,5 Mio.", "USD 2 Millionen", "USD 2 Mrd.", "USD 2 Mia.",
+    "USD 300 tusen", "USD 3 hundre tusen", "USD 3 mill.", "USD 3 millioner", "USD 2 milliarder",
+    # a range: the scale belongs to both ends
+    "$1-2 million", "$1 - $2 million", "$1 to $2 million", "$1 or 2 million", "between $1 and 2 million",
+    "between US$1 and US$2 million", "między USD 1 a USD 2 mln", "USD 1 lub 2 mln", "zwischen USD 1 und 2 Millionen",
+    "USD 1 bis 2 Mio.", "mellom USD 1 og USD 2 millioner", "USD 1 til 2 mill.",
+])
+def test_a_scaled_amount_is_not_read_without_its_scale(amount):
+    for language in ("pl", "en", "de", "nb"):
+        # in the state and in the rule: no false "$1.5 < $200,000" and no false "$200,000 > $1.5"
+        assert lines_of(f"Contract value: {amount}.", "Is it above $200,000?", language=language) == []
+        assert lines_of("Contract value: $200,000.", f"Is it above {amount}?", language=language) == []
+
+
+def test_the_year_before_a_scaled_amount_is_not_an_amount():
+    assert lines_of("In 2026 EUR 2 million was paid.", "Is it above EUR 200,000?", language="en") == []
+
+
+@pytest.mark.parametrize("text", [
+    "$500 monthly", "$500 M.Sc. fee", "$500 kept", "$500 m.in. za transport", "$500 between them", "$500 minimum",
+    "$500 to pay", "$500 and 2 million people", "$500 - see note", "$500/1M tokens", "$500 - 4K monitor",
+    "a) $500 b) nothing", "$500 m/mva", "$500 m. mva", "$500 m/ voks", "$500\n- 750k emails",
+])
+def test_words_after_an_amount_that_are_not_its_scale_do_not_hide_it(text):
+    assert lines_of(f"- Fee: {text}", "Is it above $200?", language="en") == ["$500 > $200"]
+
+
+def test_only_the_scaled_end_of_a_range_is_left_out_when_the_first_number_is_larger():
+    assert lines_of("Loans from $500,000 to $1 million.", "Above $200,000?", language="en") == ["$500,000 > $200,000"]
+
+
+def test_no_sum_with_a_scaled_amount_left_out():
+    # the rest is not the total
+    rule = "Is the total above $1,000,000?"
+    for state in ("- Rent $300,000\n- Payroll $1.5 million\n- Tools $20,000",
+                  "Rent $300,000, payroll $1.5 million, tools $20,000."):
+        assert lines_of(state, rule, language="en") == ["$300,000 < $1,000,000", "$20,000 < $1,000,000"]
+    # also when the number itself could be 1.25 or 1250, and for the other amount on its line
+    for state in ("- A: $300\n- B: $1.250 million\n- C: $400", "- A: $300\n- B: $400\n- C: $500 (budget €1.250 million)"):
+        assert not any("+" in x for x in lines_of(state, "Is the total above $1,000?", language="en"))
+    # also no sum of the lines that share a description
+    for rent in ("$1.5 million", "$1-2 million", "about $300k (estimate)"):
+        assert lines_of(f"- Rent: $300,000\n- Rent: $400,000\n- Rent: {rent}", rule, language="en") == [
+            "$300,000 < $1,000,000", "$400,000 < $1,000,000"]
+    # two amounts on a line, as with "$4,000,000": the rates are not a list to add up
+    state = "- Loan A: 5% on $4 million\n- Loan B: 3% on $2 million"
+    assert lines_of(state, "Is the interest rate above 6%?", language="en") == ["5% < 6%", "3% < 6%"]

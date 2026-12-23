@@ -207,7 +207,17 @@ AMOUNT_SUFFIX = re.compile(r"(?<![\w.,/\-−'’])(?:(" + _NUM + r")\s?[-–]\s?
                            + "|".join(f"(?P<u{i}>{rx})"
                                       for i, (u, rx) in enumerate(_UNIT_SUFFIX)) + r")(?![\w])")
 _SUFFIX_GROUPS = [(f"u{i}", u) for i, (u, _) in enumerate(_UNIT_SUFFIX)]
-AMOUNT_PREFIX = re.compile(r"(?<![\-−'’])(£|€|\$|\b(?:GBP|EUR|USD|NOK|PLN|CHF|SEK|DKK|kr\.?))\s?(" + _NUM + r")(?![\d])", re.I)
+_CUR = r"(?:£|€|\$|\b(?:GBP|EUR|USD|NOK|PLN|CHF|SEK|DKK|kr\.?))"
+AMOUNT_PREFIX = re.compile(r"(?<![\-−'’])(" + _CUR + r")\s?(" + _NUM + r")(?![\d])", re.I)
+# A scale after a prefixed amount ("$1.5 million", "EUR 2 mln", "$300k"), also when it stands only after the second of
+# two amounts ("$1-2 million", "between $1 and $2 million"; group 1 is that second number). The number alone would be
+# wrong by that factor. Not a scale: the Norwegian "m/" of "kr 500 m/mva" (with) and a number in the next list line.
+# In the usual suffixed form ("1,5 mln zł") the scale already keeps AMOUNT_SUFFIX from matching.
+_SCALE = (r"(?:[\s\-‑–]{0,8}(?:hund(?:red|re|ert)\w*|thousands?|tys|tysi[ąaęe]c\w*|tsd|tausend|tusen|mln|mio|mn|mm|mil|"
+          r"mill|mill?ion\w*|mld|mrd|mia|bn|bln|mill?iard\w*|bill?ion\w*|tn|trillion\w*|trylion\w*)|"
+          r"[kmbt]|[ \t\u00a0\u202f](?:k|(?-i:[BM])|m(?!\.?\s?(?:mva|moms)\b|/(?!\s?(?:year|yr|month|rok|mies|Jahr|Monat|år|mnd)))))(?!\w|\.\w)")
+SCALED = re.compile(r"(?![^\S\n]*\n\s*[-–—]\s)(?:\s?(?:[-–—]|to|do|bis|til|and|or|i|a|lub|albo|und|oder|og|eller)\s?"
+                    r"(?:(?:[A-Z]{2})?" + _CUR + r"\s?)?(" + _NUM + r"))?" + _SCALE, re.I)
 
 PERSONS = re.compile(r"\b(\d{1,2})\s+(?:osob[ya]?|osób|członk\w+|persons?|people|Personen|personer|"
                      r"members|Mitglieder|medlemmer)\b", re.I)
@@ -521,7 +531,8 @@ def _places(raw: str, lang: str) -> int:
 
 def find_amounts(text: str, lang: str, masked: Sequence[tuple[int, int]] = ()) -> list[_Amount]:
     """Numbers with a unit (currency, %, data size, weight, length, hours, ...), in order of appearance. A range
-    "24,95-25,05 mm" gives two amounts. Spans in `masked` (dates) are skipped."""
+    "24,95-25,05 mm" gives two amounts. Spans in `masked` (dates) are skipped. An amount with a
+    scale ("$1.5 million") has the value None: it is not compared, and nothing is summed with it."""
     out = []
     masked = sorted(masked)
     mstarts = [x for x, _ in masked]
@@ -563,6 +574,11 @@ def find_amounts(text: str, lang: str, masked: Sequence[tuple[int, int]] = ()) -
         if not free(m.start(), m.end()) or negative(m.start()):
             continue
         v = _number(m.group(2), lang, money=True)
+        s = SCALED.match(text, m.end())
+        # a range ascends: "$1-2 million" shares its scale, "$500,000 to $1 million" and "$450 - 4K monitor" do not
+        if s and (v is None or s.group(1) is None or v < (_number(s.group(1), lang) or 0)):
+            out.append(_Amount(m.start(), m.end(), None, _CUR_PREFIX[m.group(1).lower()], 0, True, m.group(1)))
+            continue  # not read as $1.5
         if v is not None:
             sym = m.group(1)
             out.append(_Amount(m.start(), m.end(), v, _CUR_PREFIX[sym.lower()], _places(m.group(2), lang), True, sym))
@@ -732,6 +748,8 @@ def facts(state: str, instructions: Sequence[str] = (), language: str | None = N
     amounts = find_amounts(state, lang, masked)
     thresholds = find_amounts(rule, lang, [(x.start, x.end) for x in find_dates(rule)])
     sums = _sums(state, amounts, lang, sentences=bool(SUM_WORDS.search(rule)))
+    amounts = [a for a in amounts if a.value is not None]
+    thresholds = [a for a in thresholds if a.value is not None]
     lines += [s for s, *_ in sums][:MAX_SUMS]
     computed = [(v, like, places) for _, v, like, places in sums[:MAX_SUMS]]
     if PER_PERSON.search(rule) or PER_PERSON.search(state):
@@ -778,6 +796,8 @@ def _sums(state: str, amounts: list[_Amount], lang: str,
     out, done = [], set()
 
     def add(group):
+        if any(a.value is None for a in group):
+            return  # the rest is not the total
         group = [a for a in group if not a.bound and a.unit not in NOT_ADDITIVE]
         key = tuple(id(a) for a in group)
         vals = tuple((a.unit, a.value) for a in group)
@@ -808,11 +828,16 @@ def _sums(state: str, amounts: list[_Amount], lang: str,
         blocks.append(cur)
     for block in blocks:
         by_unit: dict[str, list[tuple[_Amount, str]]] = {}
+        unread = set()  # units of the lines with an amount that was not read: the rest of the list is not their total
         for a, b, raw in block:
             here = amounts[bisect_left(starts, a):bisect_left(starts, b)]
-            if len(here) == 1:  # one amount per line: a list of amounts
+            if any(x.value is None for x in here):
+                unread.update(x.unit for x in here)
+            elif len(here) == 1:  # one amount per line: a list of amounts
                 by_unit.setdefault(here[0].unit, []).append((here[0], _strip_numbers(raw)))
         for unit, items in by_unit.items():
+            if unit in unread:
+                continue
             labels: dict[str, list[_Amount]] = {}
             for x, label in items:
                 labels.setdefault(label, []).append(x)
